@@ -1,7 +1,7 @@
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
-import httpx, asyncio, json
+import httpx, asyncio, json, re
 from .config import settings
 from .github_client import InvalidRepositoryURL, normalize_github_url, fetch_public_repository, fetch_analysis, fetch_commit_detail
 from .api_schemas import RepositoryValidationRequest, RepositoryValidationResponse, RepositoryComparisonRequest, ExplainerRequest
@@ -24,6 +24,33 @@ app.add_middleware(SecurityHeadersMiddleware)
 
 @app.get("/api/health")
 async def health(): return {"status":"ok","service":"repotrace-api","phase":7,"read_only":True}
+
+@app.get("/api/status")
+async def application_status():
+    """Operational status without exposing credentials or secrets."""
+    from .github_client import GitHubClient
+    token_configured = bool((settings.github_token or "").strip())
+    token_valid = None
+    token_error = None
+    if token_configured:
+        try:
+            await GitHubClient().get("user")
+            token_valid = True
+        except PermissionError as exc:
+            token_valid = False if "rejected GITHUB_TOKEN" in str(exc) else None
+            token_error = str(exc)
+        except RuntimeError as exc:
+            token_error = str(exc)
+    return {
+        "backend": {"status": "online", "version": app.version},
+        "github": {
+            "token_configured": token_configured,
+            "token_valid": token_valid,
+            "token_error": token_error,
+            "rate_limit": dict(GitHubClient.rate_limit),
+        },
+        "storage": {"mode": "local-json", "cross_device_sync": False},
+    }
 
 async def translate_errors(call):
     try: return await call
@@ -197,6 +224,10 @@ async def repository_explainer(owner:str,name:str,payload:ExplainerRequest):
 from fastapi.responses import Response
 from .repository_management import store as phase6_store, build_export, csv_bytes, pdf_bytes
 
+def export_filename(name: str, extension: str) -> str:
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-_")[:80] or "repository"
+    return f"RepoTrace-{safe_name}-report.{extension}"
+
 @app.get("/api/repositories/{owner}/{name}/export/json")
 async def export_repository_json(owner: str, name: str, include_optional: bool = True):
     analysis = await translate_errors(fetch_analysis(owner, name, 1, 100))
@@ -213,10 +244,10 @@ async def export_repository_json(owner: str, name: str, include_optional: bool =
         health=optional.get("health"), graph=optional.get("relationship_graph"),
         forks=optional.get("fork_divergence"))
     return Response(content=json.dumps(report, ensure_ascii=False, indent=2, default=str),
-        media_type="application/json", headers={"Content-Disposition": f'attachment; filename="{owner}-{name}-repotrace.json"'})
+        media_type="application/json", headers={"Content-Disposition": f'attachment; filename="{export_filename(name, "json")}"'})
 
 @app.get("/api/repositories/{owner}/{name}/export/csv")
-async def export_repository_csv(owner: str, name: str, dataset: str = Query("commits"), path: str | None = None, other_repository: str | None = None):
+async def export_repository_csv(owner: str, name: str, dataset: str = Query("report"), path: str | None = None, other_repository: str | None = None):
     analysis = await translate_errors(fetch_analysis(owner, name, 1, 100))
     extra = {}
     if dataset == "file_history":
@@ -230,7 +261,7 @@ async def export_repository_csv(owner: str, name: str, dataset: str = Query("com
     try: data = csv_bytes(dataset, analysis, extra)
     except ValueError as exc: raise HTTPException(status_code=422, detail=str(exc)) from exc
     return Response(content=data, media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{owner}-{name}-{dataset}.csv"'})
+        headers={"Content-Disposition": f'attachment; filename="{export_filename(name, "csv")}"'})
 
 @app.get("/api/repositories/{owner}/{name}/export/pdf")
 async def export_repository_pdf(owner: str, name: str):
@@ -248,11 +279,15 @@ async def export_repository_pdf(owner: str, name: str):
     try: data = pdf_bytes(report)
     except RuntimeError as exc: raise HTTPException(status_code=501, detail=str(exc)) from exc
     return Response(content=data, media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{owner}-{name}-repotrace.pdf"'})
+        headers={"Content-Disposition": f'attachment; filename="{export_filename(name, "pdf")}"'})
 
 @app.get("/api/saved-repositories")
 async def saved_repositories():
     return {"items": phase6_store.list_repositories()}
+
+@app.delete("/api/saved-repositories")
+async def clear_saved_repositories():
+    return {"deleted": phase6_store.clear_repositories()}
 
 @app.post("/api/saved-repositories/{owner}/{name}")
 async def save_repository(owner: str, name: str):
@@ -260,7 +295,8 @@ async def save_repository(owner: str, name: str):
     if repo.get("private"): raise HTTPException(status_code=403, detail="Private repositories are not supported.")
     item = phase6_store.save_repository(owner, name, {
         "description": repo.get("description"), "default_branch": repo.get("default_branch"),
-        "stars": repo.get("stargazers_count"), "html_url": repo.get("html_url")})
+        "stars": repo.get("stargazers_count"), "forks": repo.get("forks_count"),
+        "language": repo.get("language"), "html_url": repo.get("html_url")})
     return item
 
 @app.delete("/api/saved-repositories/{owner}/{name}")

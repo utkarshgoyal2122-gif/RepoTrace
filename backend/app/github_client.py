@@ -1,4 +1,7 @@
 import re
+import asyncio
+import time
+import json
 from dataclasses import dataclass
 from urllib.parse import urlparse, unquote
 
@@ -38,32 +41,131 @@ def normalize_github_url(raw_url: str) -> ParsedRepository:
     return ParsedRepository(owner, repo, f"https://github.com/{owner}/{repo}", ref_type, ref_value)
 
 class GitHubClient:
+    """Small server-side GitHub REST client with bounded retries and per-process caching.
+
+    Cache keys include query parameters. In-flight requests are coalesced so concurrent
+    dashboard modules share the same GitHub response instead of consuming duplicate quota.
+    """
+    _cache: dict[str, tuple[float, object]] = {}
+    _inflight: dict[str, asyncio.Task] = {}
+    _cache_ttl = 180
+    _cache_max = 512
+    rate_limit = {"limit": None, "remaining": None, "reset": None, "checked_at": None,
+                  "authenticated": False, "token_configured": bool((settings.github_token or "").strip())}
+
     def __init__(self):
-        self.headers = {"Accept":"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28", "User-Agent":"RepoTrace/0.2"}
-        if settings.github_token: self.headers["Authorization"] = f"Bearer {settings.github_token}"
+        self.headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "RepoTrace/1.0",
+        }
+        token = (settings.github_token or "").strip()
+        if token:
+            self.headers["Authorization"] = f"Bearer {token}"
         self.base = settings.github_api_base.rstrip("/")
 
+    @classmethod
+    def _cache_key(cls, url, params):
+        return url + "?" + json.dumps(params or {}, sort_keys=True, separators=(",", ":"))
+
+    async def _request(self, url, params, raw):
+        last_error = None
+        for attempt in range(3):
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(15, connect=5), follow_redirects=False
+                ) as client:
+                    response = await client.get(url, headers=self.headers, params=params)
+                headers = response.headers
+                self.__class__.rate_limit = {
+                    "limit": headers.get("X-RateLimit-Limit"),
+                    "remaining": headers.get("X-RateLimit-Remaining"),
+                    "reset": headers.get("X-RateLimit-Reset"),
+                    "checked_at": int(time.time()),
+                    "token_configured": bool((settings.github_token or "").strip()),
+                }
+                if response.status_code in (200, 204):
+                    self.__class__.rate_limit["authenticated"] = bool((settings.github_token or "").strip())
+                    if response.status_code == 204:
+                        return b"" if raw else None
+                    return response.content if raw else response.json()
+                if response.status_code == 404:
+                    raise LookupError("Repository resource not found or not publicly accessible.")
+                if response.status_code == 401:
+                    self.__class__.rate_limit["authenticated"] = False
+                    raise PermissionError("GitHub rejected GITHUB_TOKEN. Check that the backend token is valid.")
+                if response.status_code == 403:
+                    remaining = headers.get("X-RateLimit-Remaining")
+                    reset = headers.get("X-RateLimit-Reset")
+                    retry_after = headers.get("Retry-After")
+                    if remaining == "0":
+                        self.__class__.rate_limit["authenticated"] = bool((settings.github_token or "").strip())
+                        raise RuntimeError(
+                            f"GitHub API rate limit exhausted. Requests reset at Unix timestamp {reset or 'unknown'}."
+                        )
+                    if retry_after and attempt < 2:
+                        try:
+                            delay = float(retry_after)
+                        except (TypeError, ValueError):
+                            delay = 1.0
+                        await asyncio.sleep(max(0.25, min(delay, 4)))
+                        continue
+                    detail = "GitHub denied this request (permissions or secondary rate limit)."
+                    if retry_after:
+                        detail += f" Retry after {retry_after} seconds."
+                    raise PermissionError(detail)
+                if response.status_code == 429:
+                    if attempt < 2:
+                        try:
+                            delay = float(headers.get("Retry-After", "1"))
+                        except (TypeError, ValueError):
+                            delay = 1.0
+                        await asyncio.sleep(max(0.25, min(delay, 4)))
+                        continue
+                    raise RuntimeError("GitHub is temporarily rate-limiting requests. Please retry shortly.")
+                if response.status_code in (500, 502, 503, 504):
+                    last_error = ConnectionError(f"GitHub temporarily returned HTTP {response.status_code}.")
+                    if attempt < 2:
+                        await asyncio.sleep(0.25 * (2 ** attempt))
+                        continue
+                    raise last_error
+                raise RuntimeError(f"GitHub returned HTTP {response.status_code}.")
+            except (httpx.TimeoutException, httpx.RequestError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.25 * (2 ** attempt))
+                    continue
+                raise ConnectionError("GitHub request failed after a small number of retries.") from exc
+        raise ConnectionError("GitHub request failed.") from last_error
+
     async def get(self, path, params=None, raw=False):
-        # Paths are assembled from route parameters and GitHub-provided refs.
-        # Reject traversal and URL authority/query injection before constructing a URL.
         decoded = unquote(str(path))
         if (not decoded or decoded.startswith(("/", "\\\\")) or "\\\\" in decoded
                 or any(part in {".", ".."} for part in decoded.split("/"))
                 or any(ord(ch) < 32 for ch in decoded) or "?" in decoded or "#" in decoded
                 or "://" in decoded):
             raise ValueError("Invalid GitHub API resource path.")
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=6), follow_redirects=False) as client:
-            response = await client.get(f"{self.base}/{path.lstrip('/')}", headers=self.headers, params=params)
-        if response.status_code == 404: raise LookupError("Repository resource not found or not publicly accessible.")
-        if response.status_code == 403:
-            remaining = response.headers.get("X-RateLimit-Remaining")
-            reset = response.headers.get("X-RateLimit-Reset")
-            if remaining == "0": raise RuntimeError(f"GitHub API rate limit reached. Reset timestamp: {reset or 'unknown'}.")
-            raise PermissionError("GitHub denied this request. The resource may be unavailable or rate-limited.")
-        if response.status_code == 401: raise PermissionError("GitHub authentication configuration is invalid.")
-        if response.status_code >= 500: raise ConnectionError("GitHub is temporarily unavailable.")
-        if response.status_code not in (200, 204): raise RuntimeError(f"GitHub returned HTTP {response.status_code}.")
-        return response.content if raw else response.json()
+        url = f"{self.base}/{path.lstrip('/')}"
+        key = self._cache_key(url, params) + ("|raw" if raw else "|json")
+        now = time.monotonic()
+        cached = self._cache.get(key)
+        if cached and now - cached[0] < self._cache_ttl:
+            return cached[1]
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(self._request(url, params, raw))
+            self._inflight[key] = task
+        try:
+            result = await task
+            if not raw:
+                if len(self._cache) >= self._cache_max:
+                    oldest = min(self._cache, key=lambda k: self._cache[k][0])
+                    self._cache.pop(oldest, None)
+                self._cache[key] = (time.monotonic(), result)
+            return result
+        finally:
+            if self._inflight.get(key) is task and task.done():
+                self._inflight.pop(key, None)
 
 async def fetch_public_repository(owner, name):
     return await GitHubClient().get(f"repos/{owner}/{name}")
@@ -84,6 +186,7 @@ async def fetch_analysis(owner, name, page=1, per_page=30, commit_query=None, au
     if until: commits_params["until"] = until
     commits = await gh.get(f"repos/{owner}/{name}/commits", commits_params)
     # Search and sorting are applied to the fetched page; GitHub's API provides date order.
+    commit_page_count = len(commits)
     if commit_query:
         q = commit_query.lower()
         commits = [c for c in commits if q in (c.get("commit",{}).get("message","")+" "+c.get("sha","")+" "+c.get("commit",{}).get("author",{}).get("name","")).lower()]
@@ -92,7 +195,11 @@ async def fetch_analysis(owner, name, page=1, per_page=30, commit_query=None, au
     try:
         contributor_stats = await gh.get(f"repos/{owner}/{name}/stats/contributors")
         if not isinstance(contributor_stats, list): contributor_stats = []
-    except Exception:
+    except RuntimeError as exc:
+        if "rate limit exhausted" in str(exc).lower():
+            raise
+        contributor_stats = []
+    except (LookupError, PermissionError, ConnectionError, httpx.RequestError):
         contributor_stats = []
     # File metadata is locally calculated from Git tree objects; content is never executed.
     ext_counts, dir_counts, largest = {}, {}, []
@@ -105,14 +212,13 @@ async def fetch_analysis(owner, name, page=1, per_page=30, commit_query=None, au
         largest.append({"path":path,"size":item.get("size",0)})
     largest.sort(key=lambda x:x["size"], reverse=True)
     readme = None
-    for candidate in ("README.md","README.rst","README","readme.md"):
-        try:
-            blob = await gh.get(f"repos/{owner}/{name}/readme")
-            import base64
-            readme = base64.b64decode(blob.get("content","")).decode("utf-8", errors="replace")[:12000]
-            break
-        except Exception:
-            pass
+    try:
+        blob = await gh.get(f"repos/{owner}/{name}/readme")
+        import base64
+        readme = base64.b64decode(blob.get("content","")).decode("utf-8", errors="replace")[:12000]
+    except LookupError:
+        # README is optional; a missing README is not an analysis failure.
+        pass
     commits_out=[]
     for c in commits:
         ca=c.get("commit",{}).get("author",{}) or {}
@@ -137,7 +243,7 @@ async def fetch_analysis(owner, name, page=1, per_page=30, commit_query=None, au
       "repository": {"owner":repo.get("owner",{}).get("login",owner),"name":repo.get("name",name),"full_name":repo.get("full_name",f"{owner}/{name}"),"description":repo.get("description"),"html_url":repo.get("html_url"),"language":repo.get("language"),"default_branch":branch,"visibility":repo.get("visibility") or "public","private":repo.get("private",False),"stars":repo.get("stargazers_count",0),"forks":repo.get("forks_count",0),"watchers":repo.get("subscribers_count",0),"open_issues":repo.get("open_issues_count",0),"created_at":repo.get("created_at"),"updated_at":repo.get("updated_at")},
       "metrics":{"file_count":len(files),"directory_count":len(dirs),"tree_truncated":truncated,"languages":languages,"file_types":ext_counts,"directories":dir_counts,"largest_files":largest[:10],"readme_summary":readme_summary,"readme_available":bool(readme)},
       "tree":{"entries":[{"path":x.get("path"),"type":x.get("type"),"size":x.get("size"),"sha":x.get("sha")} for x in tree[:20000]],"truncated":truncated},
-      "commits":{"items":commits_out,"page":page,"per_page":per_page,"has_more":len(commits)>=per_page},
+      "commits":{"items":commits_out,"page":page,"per_page":per_page,"has_more":commit_page_count>=per_page},
       "contributors":{"items":contrib_out,"note":"GitHub contributor statistics; may be incomplete for very large repositories or anonymous contributors."}
     }
 

@@ -36,3 +36,27 @@ def test_pdf_generates_nonempty_document():
     report=build_export("octo","demo",{"repository":{"full_name":"octo/demo","html_url":"https://github.com/octo/demo"},"metrics":{"languages":{"Python":100}},"tree":{"entries":[],"truncated":False},"commits":{"items":[]},"contributors":{"items":[]}})
     result=pdf_bytes(report)
     assert result.startswith(b"%PDF") and len(result)>500
+
+
+def test_clear_repositories_also_clears_history(tmp_path):
+    s = LocalStore(tmp_path / "state.json")
+    s.save_repository("octo", "one")
+    s.save_repository("octo", "two")
+    s.add_history("octo", "one", "complete")
+    assert s.clear_repositories() == 2
+    assert s.list_repositories() == []
+    assert s.history("octo", "one") == []
+
+
+def test_report_csv_contains_repository_metadata_commits_and_contributors():
+    analysis = {
+        "repository": {"full_name": "octo/demo", "description": "Example project"},
+        "metrics": {"file_count": 4, "languages": {"Python": 1200}},
+        "commits": {"items": [{"sha": "abc", "message": "Initial commit", "author": "A"}]},
+        "contributors": {"items": [{"username": "octocat", "commits": 5}]},
+    }
+    text = csv_bytes("report", analysis).decode("utf-8-sig")
+    assert "octo/demo" in text
+    assert "Initial commit" in text
+    assert "octocat" in text
+    assert "Python" in text
