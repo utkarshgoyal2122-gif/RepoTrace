@@ -1,7 +1,7 @@
 """Phase 3 read-only Git history services. Uses GitHub's Git database APIs; no code execution."""
 import asyncio, base64, difflib, time
 from urllib.parse import quote
-from .github import GitHubClient
+from .github_client import GitHubClient
 
 _CACHE = {}
 _CACHE_TTL = 180

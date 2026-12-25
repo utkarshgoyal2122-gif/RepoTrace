@@ -1,5 +1,5 @@
 import pytest
-from app.github import normalize_github_url, InvalidRepositoryURL
+from app.github_client import normalize_github_url, InvalidRepositoryURL
 
 
 @pytest.mark.parametrize(

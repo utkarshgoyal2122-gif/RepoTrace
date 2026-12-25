@@ -1,5 +1,5 @@
 import pytest
-from app.github import GitHubClient
+from app.github_client import GitHubClient
 
 
 @pytest.mark.parametrize("path", [
@@ -30,7 +30,7 @@ def test_api_responses_include_security_headers():
 
 
 def test_csv_export_neutralizes_spreadsheet_formulas():
-    from app.phase6 import csv_bytes
+    from app.repository_management import csv_bytes
     analysis = {'commits': {'items': [
         {'sha': 'abc', 'message': '=HYPERLINK("https://evil.example")', 'author': '@SUM(1,1)'}
     ]}}

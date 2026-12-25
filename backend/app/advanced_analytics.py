@@ -1,8 +1,8 @@
 """Phase 5: comparable repository metrics and evidence-grounded repository Q&A."""
 import asyncio, base64, re, time
 from datetime import datetime, timedelta, timezone
-from .github import GitHubClient, fetch_analysis
-from .insights import health_report
+from .github_client import GitHubClient, fetch_analysis
+from .repository_insights import health_report
 from .config import settings
 import httpx
 

@@ -50,7 +50,7 @@ def test_snapshot_date_resolution_route(monkeypatch):
 
 
 def test_snapshot_comparison_uses_blob_shas(monkeypatch):
-    import app.history as history
+    import app.repository_history as history
     async def fake_snapshot(owner, name, ref):
         if ref == 'base-unique':
             entries = [
@@ -81,7 +81,7 @@ def test_file_compare_route(monkeypatch):
 
 
 def test_unified_file_diff_uses_exact_revisions(monkeypatch):
-    import app.history as history
+    import app.repository_history as history
     async def fake_revision(owner, name, path, ref):
         content = 'line one\nline two\n' if ref == 'base-file-diff' else 'line one\nchanged line\n'
         return {'path': path, 'ref': ref, 'type': 'file', 'content': content}

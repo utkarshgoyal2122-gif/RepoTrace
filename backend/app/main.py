@@ -3,9 +3,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 import httpx, asyncio, json
 from .config import settings
-from .github import InvalidRepositoryURL, normalize_github_url, fetch_public_repository, fetch_analysis, fetch_commit_detail
-from .schemas import RepositoryValidationRequest, RepositoryValidationResponse, RepositoryComparisonRequest, ExplainerRequest
-from .history import get_file_history, get_file_revision, compare_file_revisions, get_forks, get_refs, get_snapshot, compare_snapshots, resolve_snapshot_date
+from .github_client import InvalidRepositoryURL, normalize_github_url, fetch_public_repository, fetch_analysis, fetch_commit_detail
+from .api_schemas import RepositoryValidationRequest, RepositoryValidationResponse, RepositoryComparisonRequest, ExplainerRequest
+from .repository_history import get_file_history, get_file_revision, compare_file_revisions, get_forks, get_refs, get_snapshot, compare_snapshots, resolve_snapshot_date
 
 app = FastAPI(title="RepoTrace API", version="0.7.0", description="Read-only GitHub repository intelligence API for RepoTrace Phases 1–7.")
 app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_origin], allow_credentials=False, allow_methods=["GET","POST","PUT","DELETE"], allow_headers=["Content-Type"])
@@ -85,13 +85,13 @@ async def file_revision_compare(owner: str, name: str, path: str = Query(..., mi
     return await translate_errors(compare_file_revisions(owner, name, path, base, head))
 
 # Phase 4 — evidence-based health and statically extracted source relationships.
-from .insights import health_report, parse_relationships, GRAPH_MAX_FILES
+from .repository_insights import health_report, parse_relationships, GRAPH_MAX_FILES
 import base64, time
 _PHASE4_CACHE = {}
 _GRAPH_CACHE = {}
 
 async def phase4_evidence(owner, name):
-    from .github import GitHubClient
+    from .github_client import GitHubClient
     gh=GitHubClient(); key=f'{owner}/{name}'
     now=time.time()
     if key in _PHASE4_CACHE and now-_PHASE4_CACHE[key]['time']<300:
@@ -119,14 +119,14 @@ async def phase4_evidence(owner, name):
 
 @app.get('/api/repositories/{owner}/{name}/health')
 async def repository_health(owner:str,name:str):
-    from .github import fetch_analysis
+    from .github_client import fetch_analysis
     d=await translate_errors(phase4_evidence(owner,name))
     a=await translate_errors(fetch_analysis(owner,name,1,100))
     return health_report(d['repo'],a.get('metrics',{}),a.get('commits',{}),a.get('contributors',{}),d['evidence'])
 
 @app.get('/api/repositories/{owner}/{name}/graph')
 async def repository_graph(owner:str,name:str,limit:int=Query(250,ge=1,le=500),language:str|None=None):
-    from .github import GitHubClient
+    from .github_client import GitHubClient
     cache_key=f"{owner}/{name}:{limit}:{language or 'all'}"
     cached=_GRAPH_CACHE.get(cache_key)
     if cached and time.time()-cached['time']<300:return cached['data']
@@ -161,7 +161,7 @@ async def repository_graph(owner:str,name:str,limit:int=Query(250,ge=1,le=500),l
 
 
 # Phase 5 — repository-to-repository comparison and evidence-grounded explainer.
-from .phase5 import compare_repositories, explain_repository
+from .advanced_analytics import compare_repositories, explain_repository
 
 @app.post("/api/repositories/compare")
 async def compare_repository_pair(payload: RepositoryComparisonRequest):
@@ -195,7 +195,7 @@ async def repository_explainer(owner:str,name:str,payload:ExplainerRequest):
 
 # Phase 6 — exports, local saved-repository workspace, settings and lifecycle.
 from fastapi.responses import Response
-from .phase6 import store as phase6_store, build_export, csv_bytes, pdf_bytes
+from .repository_management import store as phase6_store, build_export, csv_bytes, pdf_bytes
 
 @app.get("/api/repositories/{owner}/{name}/export/json")
 async def export_repository_json(owner: str, name: str, include_optional: bool = True):

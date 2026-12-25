@@ -1,4 +1,4 @@
-from app.insights import health_report, parse_relationships
+from app.repository_insights import health_report, parse_relationships
 
 def test_health_formula_renormalizes_available_weights_and_keeps_missing_distinct():
     report=health_report({}, {}, {'items':[{'date':'2026-12-20T00:00:00Z'}]}, {'items':[]}, {'files':[{'path':'README.md'}], 'open_issues':None,'open_prs':None,'branch_count':None})

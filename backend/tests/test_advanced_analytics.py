@@ -1,5 +1,5 @@
 from datetime import datetime, timezone, timedelta
-from app.phase5 import _age_days, _metrics, _path_checks
+from app.advanced_analytics import _age_days, _metrics, _path_checks
 
 
 def test_age_days_handles_missing_and_iso_dates():

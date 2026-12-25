@@ -1,6 +1,6 @@
 
 import csv, io, json
-from app.phase6 import LocalStore, build_export, csv_bytes, SCHEMA_VERSION
+from app.repository_management import LocalStore, build_export, csv_bytes, SCHEMA_VERSION
 
 def test_local_store_save_delete_settings_and_history(tmp_path):
     s=LocalStore(tmp_path/"state.json")
@@ -32,7 +32,7 @@ def test_export_json_schema_and_missing_optional_modules():
 
 
 def test_pdf_generates_nonempty_document():
-    from app.phase6 import pdf_bytes
+    from app.repository_management import pdf_bytes
     report=build_export("octo","demo",{"repository":{"full_name":"octo/demo","html_url":"https://github.com/octo/demo"},"metrics":{"languages":{"Python":100}},"tree":{"entries":[],"truncated":False},"commits":{"items":[]},"contributors":{"items":[]}})
     result=pdf_bytes(report)
     assert result.startswith(b"%PDF") and len(result)>500
