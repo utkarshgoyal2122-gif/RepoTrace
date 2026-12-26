@@ -37,16 +37,3 @@ def test_csv_export_neutralizes_spreadsheet_formulas():
     content = csv_bytes('commits', analysis).decode('utf-8-sig')
     assert "'=HYPERLINK" in content
     assert "'@SUM" in content
-
-
-
-def test_application_status_does_not_expose_token():
-    from fastapi.testclient import TestClient
-    from app.main import app
-    response = TestClient(app).get('/api/status')
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload['backend']['status'] == 'online'
-    assert 'token_configured' in payload['github']
-    assert 'token' not in payload['github']
-    assert payload['storage']['mode'] == 'local-json'

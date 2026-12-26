@@ -56,13 +56,6 @@ class LocalStore:
         d=self._read(); key=f"{owner.lower()}/{name.lower()}"
         existed=d["repositories"].pop(key,None) is not None
         d["history"].pop(key,None); self._write(d); return existed
-    def clear_repositories(self):
-        d=self._read()
-        count = len(d["repositories"])
-        d["repositories"] = {}
-        d["history"] = {}
-        self._write(d)
-        return count
     def update_status(self,owner,name,status,error=None):
         d=self._read(); key=f"{owner.lower()}/{name.lower()}"
         item=d["repositories"].setdefault(key,{"owner":owner,"name":name,"full_name":f"{owner}/{name}","url":f"https://github.com/{owner}/{name}","saved_at":now()})
@@ -98,22 +91,7 @@ def build_export(owner,name,analysis,health=None,graph=None,forks=None,history=N
 def csv_bytes(dataset,analysis,extra=None):
     extra = extra or {}
     out=io.StringIO(newline="")
-    if dataset=="report":
-        rows=[]
-        for key, value in (analysis.get("repository") or {}).items():
-            rows.append({"record_type":"repository","field":key,"value":json.dumps(value,ensure_ascii=False) if isinstance(value,(dict,list)) else value})
-        for key, value in (analysis.get("metrics") or {}).items():
-            rows.append({"record_type":"metric","field":key,"value":json.dumps(value,ensure_ascii=False) if isinstance(value,(dict,list)) else value})
-        for language, byte_count in (analysis.get("metrics",{}).get("languages") or {}).items():
-            rows.append({"record_type":"language","field":language,"value":byte_count})
-        for commit in analysis.get("commits",{}).get("items",[]):
-            for field in ("sha","short_sha","message","author","username","date","url"):
-                rows.append({"record_type":"commit","field":field,"value":commit.get(field)})
-        for contributor in analysis.get("contributors",{}).get("items",[]):
-            for field in ("username","commits","additions","deletions","first_contribution","last_contribution","type","url"):
-                rows.append({"record_type":"contributor","field":field,"value":contributor.get(field)})
-        fields=["record_type","field","value"]
-    elif dataset=="commits":
+    if dataset=="commits":
         rows=analysis.get("commits",{}).get("items",[]); fields=["sha","short_sha","message","author","username","date","url"]
     elif dataset=="contributors":
         rows=analysis.get("contributors",{}).get("items",[]); fields=["username","commits","additions","deletions","first_contribution","last_contribution","type","url"]
@@ -132,7 +110,7 @@ def csv_bytes(dataset,analysis,extra=None):
         for metric, result in metrics.items():
             rows.append({"metric":metric,"status":result.get("status"),"repository_a":(result.get("a") or {}).get("value"),"repository_b":(result.get("b") or {}).get("value"),"higher":result.get("higher")})
         fields=["metric","status","repository_a","repository_b","higher"]
-    else: raise ValueError("Unsupported CSV dataset. Choose report, commits, contributors, files, languages, file_history, repository_metrics or comparison.")
+    else: raise ValueError("Unsupported CSV dataset. Choose commits, contributors, files, languages, file_history, repository_metrics or comparison.")
     def spreadsheet_safe(value):
         if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
             return "'" + value
